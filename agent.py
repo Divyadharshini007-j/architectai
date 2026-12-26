@@ -93,7 +93,7 @@ def _plantuml_encode(text: str) -> str:
     return "".join(out)
 
 
-def _sqlite_dialect(sql: str) -> str:
+def _sqlite_dialect(sql: str, dialect: str = "postgresql") -> str:
     """Strip MySQL/Postgres-only syntax that SQLite cannot parse but that is not a real error."""
     s = _strip_sql_comments(sql)
     s = re.sub(r"\bAUTO_?INCREMENT\b(\s*=\s*\d+)?", "", s, flags=re.I)
@@ -107,8 +107,10 @@ def _sqlite_dialect(sql: str) -> str:
     s = re.sub(r"\bGENERATED\s+(ALWAYS|BY\s+DEFAULT)\s+AS\s+IDENTITY(\s*\([^)]*\))?", "", s, flags=re.I)
     s = re.sub(r"\b(SMALL|BIG)?SERIAL\b", "INTEGER", s, flags=re.I)
     s = re.sub(r"::\w+", "", s)
-    s = re.sub(r"\$(\w*)\$.*?\$\1\$", "''", s, flags=re.S)  # dollar-quoted string
-    s = s.replace("\\'", "''")                                # MySQL \' escape
+    if dialect == "postgresql":
+        s = re.sub(r"\$(\w*)\$.*?\$\1\$", "''", s, flags=re.S)  # dollar-quoted string
+    if dialect == "mysql":
+        s = s.replace("\\'", "''")                            # MySQL \' escape
     s = re.sub(r"\bDEFAULT\s+(\w+\(\))", r"DEFAULT (\1)", s, flags=re.I)
     return s
 
@@ -145,6 +147,7 @@ DIALECT_RULES = {
         (r"\bgen_random_uuid\s*\(", "gen_random_uuid() is PostgreSQL"),
         (r"\bAUTOINCREMENT\b", "AUTOINCREMENT is SQLite (use AUTO_INCREMENT)"),
         (r"\bCREATE\s+TYPE\b", "CREATE TYPE is PostgreSQL (use an inline ENUM(...) column)"),
+        (r"(?<![\w$])\$\w*\$", "$$-quoted strings are PostgreSQL syntax"),
     ],
     "sqlite": [
         (r"\bAUTO_INCREMENT\b", "AUTO_INCREMENT is MySQL (SQLite uses INTEGER PRIMARY KEY AUTOINCREMENT)"),
@@ -153,6 +156,7 @@ DIALECT_RULES = {
         (_col_type(r"ENUM\s*\("), "ENUM(...) is not SQLite (use TEXT with a CHECK)"),
         (r"::\w+", ":: casts are PostgreSQL syntax"),
         (r"\bCREATE\s+TYPE\b", "CREATE TYPE is PostgreSQL"),
+        (r"(?<![\w$])\$\w*\$", "$$-quoted strings are PostgreSQL syntax"),
     ],
 }
 
@@ -163,15 +167,28 @@ def _strip_sql_comments(sql: str) -> str:
     return re.sub(r"--[^\n]*", "", re.sub(r"(?s)/\*.*?\*/", "", sql))
 
 
-_SQL_TOKEN = re.compile(
-    r"--[^\n]*"                        # line comment
-    r"|/\*.*?(?:\*/|$)"                 # block comment
-    r"|'(?:[^'\\]|''|\\.)*'"            # string literal ('' or \' escapes)
-    r"|\$(\w*)\$.*?\$\1\$"               # PostgreSQL dollar-quoted string
-    r"|\"(?:[^\"]|\"\")*\""               # "quoted identifier" (a string in MySQL's default mode)
-    r"|`(?:[^`]|``)*`",                  # `MySQL identifier`
-    re.S,
-)
+# Single-quoted strings: '' escapes everywhere; backslash escapes only in MySQL and PostgreSQL E'...'.
+_SINGLE_QUOTED = {
+    "mysql": r"'(?:[^'\\]|''|\\.)*'",
+    "postgresql": r"[Ee]'(?:[^'\\]|''|\\.)*'|'(?:[^']|'')*'",
+    "sqlite": r"'(?:[^']|'')*'",
+}
+
+
+def _sql_token_re(dialect: str):
+    parts = [
+        r"--[^\n]*",                         # line comment
+        r"/\*.*?(?:\*/|$)",                   # block comment
+        _SINGLE_QUOTED.get(dialect, _SINGLE_QUOTED["sqlite"]),
+    ]
+    if dialect == "postgresql":
+        parts.append(r"\$(\w*)\$.*?\$\1\$")  # dollar-quoted string
+    parts += [r"\"(?:[^\"]|\"\")*\"",         # "quoted identifier" (a string in MySQL's default mode)
+              r"`(?:[^`]|``)*`"]              # `MySQL identifier`
+    return re.compile("|".join(parts), re.S)
+
+
+_SQL_TOKEN = {d: _sql_token_re(d) for d in ("postgresql", "mysql", "sqlite")}
 
 
 def _mask_sql_token(m) -> str:
@@ -183,14 +200,16 @@ def _mask_sql_token(m) -> str:
     return "''"
 
 
-def _sql_code(sql: str) -> str:
+def _sql_code(sql: str, dialect: str = "postgresql") -> str:
     """SQL punctuation and keywords only: comments removed, string contents and quoted names masked,
     so text like 'DATETIME' or "Welcome :)" can't trigger the syntax rules."""
-    return _SQL_TOKEN.sub(_mask_sql_token, re.sub(r"```\w*", "", sql))
+    token = _SQL_TOKEN.get(dialect, _SQL_TOKEN["postgresql"])
+    return token.sub(_mask_sql_token, re.sub(r"```\w*", "", sql))
 
 
 def sql_dialect_problems(sql: str, dialect: str) -> list:
-    body = _sql_code(sql)
+    dialect = dialect.lower()
+    body = _sql_code(sql, dialect)
     problems = [msg for pattern, msg in GENERIC_SQL_RULES + DIALECT_RULES.get(dialect.lower(), [])
                 if re.search(pattern, body, re.I)]
     if body.count("(") != body.count(")"):
@@ -322,7 +341,7 @@ class ArchitectAgent:
         dialect = self.sql_dialect.lower()
         native = dialect == "sqlite"  # only SQLite can really be executed here
         raw = self.outputs["db_schema"]
-        sql = _strip_sql_comments(raw) if native else _sqlite_dialect(raw)
+        sql = _strip_sql_comments(raw) if native else _sqlite_dialect(raw, dialect)
         con = sqlite3.connect(":memory:")
         problems = sql_dialect_problems(raw, dialect)
         unparsed = {}  # non-SQLite dialects: SQLite parse failures are only notes, not errors
