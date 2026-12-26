@@ -10,11 +10,28 @@ Each output is validated against domain rules and automatically re-generated whe
 
 Supported LLM providers: Gemini, Groq, Mistral, Cohere, OpenRouter.
 
+## Agent mode
+
+Tick **Agent mode** in the UI (or call `POST /agent`) to let an LLM planner drive the work instead of a fixed pipeline. At each step the planner sees the current state and picks one tool:
+
+| Tool | What it does |
+| --- | --- |
+| `analyze_requirements` | Builds the shared spec (entities, actors, relationships) |
+| `generate` | Creates an artifact, or revises it with specific fix instructions |
+| `validate` | Domain-rule score (0-4) and missing items |
+| `render_check` | Renders a diagram on the PlantUML server and reports syntax errors |
+| `sql_check` | Runs the schema in SQLite and checks every foreign key target exists |
+| `consistency_check` | Checks diagrams and schema use the spec's entities, tables and actors |
+| `finish` | Stops once all 6 artifacts exist |
+
+Guardrails: a step limit (`max_steps`, default 22), at most 2 revisions per artifact, and a deterministic fallback policy when the planner's reply is not valid JSON. The response has the same keys as `/generate` plus `agent.trace` (every thought, tool call and observation), shown in the UI as the agent trace.
+
 ## Project layout
 
 | Path | Purpose |
 | --- | --- |
-| `main.py` | FastAPI backend (`/generate`, `/health`) |
+| `main.py` | FastAPI backend (`/generate`, `/agent`, `/health`) |
+| `agent.py` | Agent mode: planner loop and tools |
 | `validators.py` | Domain detection, output validation and auto-fix prompts |
 | `frontend/` | React + TypeScript + Tailwind UI (Vite) |
 | `dataset/` | Pre-generated outputs used as backup |
@@ -61,3 +78,9 @@ The frontend calls `http://127.0.0.1:8000/generate` by default. To change it, se
 
 `llm`: `gemini` | `groq` | `mistral` | `cohere` | `openrouter`
 `output_type`: `all` | `er_diagram` | `class_diagram` | `sequence_diagram` | `usecase_diagram` | `db_schema` | `tech_stack`
+
+`POST /agent`
+
+```json
+{ "description": "A library system with books, members and borrowing records", "llm": "groq", "max_steps": 22 }
+```

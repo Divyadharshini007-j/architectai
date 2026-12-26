@@ -21,6 +21,7 @@ from validators import (
     validate_output,
     auto_fix_prompt,
 )
+from agent import ArchitectAgent
 
 app = FastAPI()
 
@@ -665,4 +666,37 @@ Generate only the requested output. No explanation, no extra text."""
         "domain_detected": domain,
         "spec": spec,
         "validation": validations,
+    }
+
+
+# ─── Agentic mode ─────────────────────────────────────────────────────────────
+class AgentInput(BaseModel):
+    description: str
+    llm: str = "gemini"
+    max_steps: int = 22
+    allow_failover: bool = True
+
+
+@app.post("/agent")
+def run_agent(input: AgentInput):
+    """LLM planner + tools loop (see agent.py). Returns the same keys as /generate plus an `agent` trace."""
+    ask_func = LLMRouter(input.llm, input.allow_failover)
+    agent = ArchitectAgent(
+        input.description, ask_func,
+        generate_spec=generate_spec, spec_block=spec_block, clean_output=clean_output,
+        max_steps=max(4, min(input.max_steps, 30)),
+    )
+    out = agent.run()
+    if not any(out[k] for k in OUTPUT_KEYS):
+        first = ask_func.errors[0] if ask_func.errors else "the agent produced no output"
+        return {"error": f"Agent failed ({first})."}
+    return {
+        **out,
+        "source": "agent",
+        "fallback_tabs": [],
+        "api_errors": ask_func.errors,
+        "llm_used": ", ".join(ask_func.used) if ask_func.used else input.llm,
+        "llm_requested": input.llm,
+        "failover": bool(ask_func.used) and ask_func.used != [input.llm],
+        "retryable": any(_error_kind(e) in TRANSIENT_KINDS for e in ask_func.errors),
     }
