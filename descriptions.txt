@@ -1,0 +1,30 @@
+1. A hospital system with doctors, patients, appointments and billing
+2. An e-commerce site with users, products, orders and payments
+3. A library system with books, members and borrowing records
+4. A university system with students, courses, teachers and grades
+5. A food delivery app with customers, restaurants, orders and delivery
+6. A banking system with customers, accounts, transactions and loans
+7. A hotel booking system with guests, rooms, reservations and payments
+8. A ride sharing app with drivers, passengers, trips and payments
+9. An HR system with employees, departments, salaries and attendance
+10. An inventory system with products, suppliers, stock and orders
+11. A school system with students, teachers, classes and exams
+12. A clinic system with patients, doctors, prescriptions and billing
+13. An airline system with passengers, flights, tickets and baggage
+14. A gym management system with members, trainers, classes and fees
+15. A real estate system with properties, buyers, sellers and agents
+16. A social media app with users, posts, comments and likes
+17. An online exam system with students, questions, answers and results
+18. A parking management system with vehicles, slots, bookings and fees
+19. A restaurant system with customers, menu, orders and payments
+20. A pharmacy system with medicines, customers, prescriptions and stock
+21. A car rental system with customers, cars, bookings and payments
+22. A news portal with authors, articles, categories and comments
+23. An event management system with events, attendees, tickets and venues
+24. A supermarket system with products, customers, cart and billing
+25. A courier system with senders, receivers, packages and tracking
+26. A blood bank system with donors, blood types, requests and stock
+27. A voting system with voters, candidates, elections and results
+28. A movie ticket booking system with users, movies, seats and payments
+29. A freelance platform with clients, freelancers, projects and payments
+30. A bus booking system with passengers, routes, seats and tickets
