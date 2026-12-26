@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
-import { Loader2, Building2, Sparkles, Code2, Database, GitBranch, Users, Layers, Cpu, AlertCircle, CheckCircle, XCircle } from 'lucide-react';
+import { Loader2, Building2, Sparkles, Code2, Database, GitBranch, Users, Layers, Cpu, AlertCircle, CheckCircle, XCircle, Bot } from 'lucide-react';
 
 const API_URL = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000/generate';
+const AGENT_URL = API_URL.replace(/\/generate$/, '/agent');
 const PLANTUML_SERVER = 'https://www.plantuml.com/plantuml';
 
 interface ValidationResult {
@@ -12,7 +13,26 @@ interface ValidationResult {
   missing_cases?: string[];
 }
 
+interface AgentStep {
+  step: number;
+  planner: 'llm' | 'fallback';
+  thought: string;
+  action: string;
+  args: Record<string, unknown>;
+  observation: string;
+}
+
+interface AgentInfo {
+  finished: boolean;
+  steps: number;
+  max_steps: number;
+  summary: string;
+  open_issues: Record<string, string[]>;
+  trace: AgentStep[];
+}
+
 interface GenerateResponse {
+  agent?: AgentInfo;
   er_diagram?: string;
   class_diagram?: string;
   sequence_diagram?: string;
@@ -169,6 +189,57 @@ function ScoreBadge({ score }: { score: number }) {
   );
 }
 
+function AgentTrace({ agent }: { agent: AgentInfo }) {
+  const [open, setOpen] = useState(true);
+  const openIssues = Object.entries(agent.open_issues || {});
+  return (
+    <div className="px-6 pb-4">
+      <div className="bg-slate-800/60 rounded-xl border border-slate-700">
+        <button
+          onClick={() => setOpen((v) => !v)}
+          className="w-full flex items-center gap-2 px-4 py-3 text-sm font-medium text-slate-200"
+        >
+          <Bot className="w-4 h-4 text-violet-400" />
+          Agent run: {agent.steps} steps
+          <span className={`ml-2 text-xs px-2 py-0.5 rounded ${agent.finished && openIssues.length === 0 ? 'bg-emerald-500/20 text-emerald-400' : 'bg-yellow-500/20 text-yellow-400'}`}>
+            {agent.finished ? (openIssues.length === 0 ? 'All checks passed' : `Finished with ${openIssues.length} open issue(s)`) : 'Stopped at step limit'}
+          </span>
+          <span className="ml-auto text-xs text-slate-500">{open ? 'Hide' : 'Show'} trace</span>
+        </button>
+        {open && (
+          <div className="px-4 pb-4 space-y-3">
+            {agent.summary && <p className="text-sm text-slate-300">{agent.summary}</p>}
+            {openIssues.length > 0 && (
+              <ul className="text-xs text-yellow-300/80 list-disc pl-5">
+                {openIssues.map(([art, probs]) => (
+                  <li key={art}>{art.replace(/_/g, ' ')}: {probs.join(' | ')}</li>
+                ))}
+              </ul>
+            )}
+            <ol className="space-y-2 max-h-96 overflow-auto">
+              {agent.trace.map((t) => (
+                <li key={t.step} className="text-xs bg-slate-900 rounded-lg p-3 border border-slate-800">
+                  <div className="flex flex-wrap items-center gap-2 mb-1">
+                    <span className="text-slate-500">#{t.step}</span>
+                    <span className="font-mono bg-violet-500/20 text-violet-300 px-2 py-0.5 rounded">{t.action}</span>
+                    {typeof t.args.artifact === 'string' && <span className="text-slate-400">{t.args.artifact.replace(/_/g, ' ')}</span>}
+                    {t.planner === 'fallback' && <span className="text-yellow-400">(fallback policy)</span>}
+                  </div>
+                  {t.thought && <p className="text-slate-400 italic">{t.thought}</p>}
+                  {typeof t.args.instructions === 'string' && t.args.instructions && (
+                    <p className="text-slate-400">Fix: {t.args.instructions}</p>
+                  )}
+                  <p className="text-slate-300 mt-1">{t.observation}</p>
+                </li>
+              ))}
+            </ol>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function App() {
   const [description, setDescription] = useState('');
   const [isLoading, setIsLoading] = useState(false);
@@ -177,6 +248,8 @@ function App() {
   const [error, setError] = useState<string | null>(null);
   const [selectedLLM, setSelectedLLM] = useState('gemini');
   const [selectedOutput, setSelectedOutput] = useState('all');
+  const [agentMode, setAgentMode] = useState(false);
+  const useAgent = agentMode && selectedOutput === 'all';
   const [regeneratingTab, setRegeneratingTab] = useState<string | null>(null);
   const [editedTabs, setEditedTabs] = useState<Record<string, boolean>>({});
   const [regenInstructions, setRegenInstructions] = useState<Record<string, string>>({});
@@ -199,14 +272,14 @@ function App() {
     setResult(null);
     setEditedTabs({});
     try {
-      const response = await fetch(API_URL, {
+      const response = await fetch(useAgent ? AGENT_URL : API_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          description,
-          llm: selectedLLM,
-          output_type: selectedOutput,
-        }),
+        body: JSON.stringify(
+          useAgent
+            ? { description, llm: selectedLLM }
+            : { description, llm: selectedLLM, output_type: selectedOutput },
+        ),
         mode: 'cors',
       });
       if (!response.ok) {
@@ -351,17 +424,33 @@ function App() {
             </div>
           </div>
 
-          {/* Generate Button */}
-          <div className="mt-4 flex justify-end">
+          {/* Agent mode + Generate Button */}
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-4">
+            <label className={`flex items-center gap-2 text-sm ${selectedOutput === 'all' ? 'text-slate-300' : 'text-slate-500'}`}>
+              <input
+                type="checkbox"
+                checked={agentMode}
+                onChange={(e) => setAgentMode(e.target.checked)}
+                disabled={isLoading || selectedOutput !== 'all'}
+                className="w-4 h-4 accent-violet-500"
+              />
+              <Bot className="w-4 h-4 text-violet-400" />
+              Agent mode
+              <span className="text-xs text-slate-500">
+                {selectedOutput === 'all'
+                  ? '(AI plans its own steps, checks diagrams/SQL and fixes problems)'
+                  : '(only for All Outputs)'}
+              </span>
+            </label>
             <button
               onClick={handleGenerate}
               disabled={isLoading || !description.trim()}
               className="flex items-center gap-2 px-6 py-3 bg-emerald-500 hover:bg-emerald-400 disabled:bg-slate-700 disabled:text-slate-500 text-white font-medium rounded-xl transition-all duration-200 disabled:cursor-not-allowed shadow-lg shadow-emerald-500/20"
             >
               {isLoading ? (
-                <><Loader2 className="w-5 h-5 animate-spin" />Generating...</>
+                <><Loader2 className="w-5 h-5 animate-spin" />{useAgent ? 'Agent working...' : 'Generating...'}</>
               ) : (
-                <><Sparkles className="w-5 h-5" />Generate</>
+                <>{useAgent ? <Bot className="w-5 h-5" /> : <Sparkles className="w-5 h-5" />}{useAgent ? 'Run Agent' : 'Generate'}</>
               )}
             </button>
           </div>
@@ -390,7 +479,11 @@ function App() {
             <p className="mt-6 text-slate-400 text-lg">
               Generating {selectedOutput === 'all' ? 'all outputs' : selectedOutput.replace(/_/g, ' ')} with {llmDisplayName[selectedLLM]}...
             </p>
-            <p className="text-slate-500 text-sm mt-2">This may take up to a minute (failed outputs are auto-fixed and retried)</p>
+            <p className="text-slate-500 text-sm mt-2">
+              {useAgent
+                ? 'Agent mode can take a few minutes: it plans, generates, runs checks and fixes problems step by step'
+                : 'This may take up to a minute (failed outputs are auto-fixed and retried)'}
+            </p>
           </div>
         )}
 
@@ -424,6 +517,8 @@ function App() {
                 </span>
               )}
             </div>
+
+            {result.agent && <AgentTrace agent={result.agent} />}
 
             {/* Tabs */}
             <div className="border-b border-slate-800 overflow-x-auto mt-2">
