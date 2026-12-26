@@ -7,6 +7,7 @@ next tool to call. Tools generate artifacts and verify them with real checkers
 and fix its own mistakes before it finishes.
 """
 import json
+import os
 import re
 import sqlite3
 import zlib
@@ -25,15 +26,20 @@ LABELS = {
     "db_schema": "DB Schema",
     "tech_stack": "Tech Stack",
 }
+CLASS_DIAGRAM_DETAIL = ("Give every class its attributes with types and its methods with parameters and return types, "
+                        "e.g. +bookAppointment(date: Date): Appointment.")
 FORMATS = {
     "er_diagram": "Generate only the PlantUML ER diagram. Start with @startuml and end with @enduml.",
-    "class_diagram": "Generate only the PlantUML class diagram. Start with @startuml and end with @enduml.",
+    "class_diagram": f"Generate only the PlantUML class diagram. {CLASS_DIAGRAM_DETAIL} Start with @startuml and end with @enduml.",
     "sequence_diagram": "Generate only the PlantUML sequence diagram. Start with @startuml and end with @enduml.",
     "usecase_diagram": "Generate only the PlantUML use case diagram with all actors. Start with @startuml and end with @enduml.",
-    "db_schema": "Generate only SQL CREATE TABLE statements with primary keys and foreign keys.",
-    "tech_stack": 'Generate only a JSON object with keys: "frontend", "backend", "database", "authentication", "hosting", "other".',
+    "db_schema": ("Generate only {dialect} SQL CREATE TABLE statements with primary keys and foreign keys. "
+                  "Use {dialect} data types and syntax so the script runs on {dialect} as-is."),
+    "tech_stack": ('Generate only a JSON object with keys: "frontend", "backend", "database", "authentication", "hosting", "other".'
+                   " Use {dialect} as the database."),
 }
-PLANTUML_SERVER = "https://www.plantuml.com/plantuml"
+# Diagrams are sent here for render checks; set PLANTUML_SERVER to a self-hosted server for private projects
+PLANTUML_SERVER = (os.getenv("PLANTUML_SERVER") or "https://www.plantuml.com/plantuml").rstrip("/")
 PUML_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_"
 MAX_REVISE_CHARS = 12000
 MAX_REVISIONS = 2  # per artifact, so the agent moves on instead of looping on one output
@@ -105,13 +111,15 @@ def _norm(name: str) -> str:
 
 
 class ArchitectAgent:
-    def __init__(self, description, ask, *, generate_spec, spec_block, clean_output, max_steps=22):
+    def __init__(self, description, ask, *, generate_spec, spec_block, clean_output, max_steps=22,
+                 sql_dialect="PostgreSQL"):
         self.description = description
         self.ask = ask
         self._generate_spec = generate_spec
         self._spec_block = spec_block
         self._clean = clean_output
         self.max_steps = max_steps
+        self.sql_dialect = sql_dialect
         self.domain = detect_domain(description)
         self.spec = None
         self.outputs = {}
@@ -146,7 +154,7 @@ class ArchitectAgent:
             return f"Revision limit reached for {art}; keep the current version and move on."
         prompt = (f"You are a software architect. Based on this business description: {self.description}"
                   f"{self._spec_block(self.spec)}\nGenerate only the requested output. No explanation, no extra text."
-                  f"\n\n{FORMATS[art]}")
+                  f"\n\n{FORMATS[art].replace('{dialect}', self.sql_dialect)}")
         if current and instructions:
             prompt += (f"\n\nHere is the current {LABELS[art]}:\n{current[:MAX_REVISE_CHARS]}"
                        f"\n\nFix these problems: {instructions}\n"
@@ -158,12 +166,16 @@ class ArchitectAgent:
         if out.startswith("ERROR"):
             self.llm_errors += 1
             return f"LLM error: {out[len('ERROR: '):]}"
+        val = validate_output(art, out, self.domain)
         if current:
             self.revisions[art] = self.revisions.get(art, 0) + 1
+            old = validate_output(art, current, self.domain)
+            if val["score"] < old["score"]:
+                return (f"Revision scored {val['score']}/4 ({val['feedback']}), worse than the current "
+                        f"{old['score']}/4, so the current {LABELS[art]} was kept.")
         self.outputs[art] = out
         self.checks.pop(art, None)
         self.consistency = None
-        val = validate_output(art, out, self.domain)
         self.validation[art] = val
         return f"{LABELS[art]} {'revised' if current else 'created'}. Validation {val['score']}/4: {val['feedback']}"
 

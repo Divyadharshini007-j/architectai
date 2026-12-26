@@ -6,7 +6,7 @@ Turn a plain-English system description into software design artifacts:
 - SQL database schema
 - Recommended tech stack (JSON)
 
-Each output is validated against domain rules and automatically re-generated when it scores low. If a provider is down or out of quota, requests fail over to another configured provider, and finally to a pre-generated dataset (`dataset/dataset.json`).
+Each output is validated against domain rules and automatically re-generated when it scores low. Names only count when they are really part of the output: entities and classes must be declared, tables must be created, and anything inside comments, notes or titles is ignored. Class diagrams must also include methods. If a provider is down or out of quota, requests fail over to another configured provider, and finally to a pre-generated dataset (`dataset/dataset.json`).
 
 Supported LLM providers: Gemini, Groq, Mistral, Cohere, OpenRouter.
 
@@ -62,7 +62,15 @@ npm run dev
 
 Open http://localhost:5173.
 
-The frontend calls `http://127.0.0.1:8000/generate` by default. To change it, set `VITE_API_URL` (for example `VITE_API_URL=/generate`, which uses the Vite dev proxy to port 8000).
+### Optional settings
+
+| Variable | Where | Default | Purpose |
+| --- | --- | --- | --- |
+| `GEMINI_MODEL`, `GROQ_MODEL`, `MISTRAL_MODEL`, `OPENROUTER_MODEL` | `.env` | see `.env.example` | Override a provider's model |
+| `SQL_DIALECT` | `.env` | `postgresql` | Default database for generated SQL (`postgresql`, `mysql`, `sqlite`); the UI's **SQL Database** selector overrides it per request |
+| `PLANTUML_SERVER` | `.env` | `https://www.plantuml.com/plantuml` | Server used by Agent mode's diagram render check |
+| `VITE_API_URL` | frontend env | `http://127.0.0.1:8000/generate` | Backend address. Set it when hosting the backend elsewhere, e.g. `VITE_API_URL=https://api.example.com/generate npm run build`. `VITE_API_URL=/generate` uses the Vite dev proxy to port 8000 |
+| `VITE_PLANTUML_URL` | frontend env | `https://www.plantuml.com/plantuml` | Server that renders diagram previews in the browser |
 
 ## API
 
@@ -78,9 +86,40 @@ The frontend calls `http://127.0.0.1:8000/generate` by default. To change it, se
 
 `llm`: `gemini` | `groq` | `mistral` | `cohere` | `openrouter`
 `output_type`: `all` | `er_diagram` | `class_diagram` | `sequence_diagram` | `usecase_diagram` | `db_schema` | `tech_stack`
+`sql_dialect` (optional): `postgresql` | `mysql` | `sqlite`
+`spec` (optional): the `spec` returned by an `all` run. Send it back when regenerating one output so names stay consistent with the other outputs.
 
 `POST /agent`
 
 ```json
 { "description": "A library system with books, members and borrowing records", "llm": "groq", "max_steps": 22 }
 ```
+
+## Reproducing the evaluation (dataset comparison)
+
+These scripts produce the per-provider datasets in `dataset/` and the comparison table in `comparison_results.csv`:
+
+1. Load your keys into the shell (the scripts read environment variables, not `.env`):
+   ```bash
+   set -a; source .env; set +a
+   ```
+2. Generate a dataset for each provider. Each script runs the 30 descriptions listed in `descriptions.txt`:
+   ```bash
+   python generate_dataset.py             # Gemini     -> dataset/dataset.json
+   python generate_dataset_groq.py        # Groq       -> dataset/dataset_groq.json
+   python generate_dataset_mistral.py     # Mistral    -> dataset/dataset_mistral.json
+   python generate_dataset_cohere.py      # Cohere     -> dataset/dataset_cohere.json
+   python generate_dataset_openrouter.py  # OpenRouter -> dataset/dataset_openrouter.json
+   ```
+   `fix_openrouter.py` re-runs OpenRouter entries that failed.
+3. Compare them:
+   ```bash
+   python compare_datasets.py             # -> comparison_results.csv
+   ```
+
+## Limitations
+
+- **Diagram previews use a public server.** By default, diagram text is sent to plantuml.com for rendering. Don't enter confidential details, or run your own server (`docker run -p 8080:8080 plantuml/plantuml-server`) and set `VITE_PLANTUML_URL` and `PLANTUML_SERVER` to `http://localhost:8080`.
+- **Scores are automatic checks, not an expert review.** They confirm that expected names and structure are present and, in Agent mode, that diagrams render and the SQL runs. They do not prove a design is correct, so review the outputs before using them.
+- **Domain rules cover common systems only.** Descriptions that don't match a known domain get structural checks only.
+- **Hosting online needs configuration.** Build the frontend with `VITE_API_URL` pointing to your hosted backend.

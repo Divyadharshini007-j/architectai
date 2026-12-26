@@ -186,6 +186,54 @@ DOMAIN_RULES = {
         "class_required_classes": ["User", "Post", "Comment", "Message"],
         "sequence_required_actors": ["User", "System", "Moderator"],
     },
+    "inventory": {
+        "er_required_entities": ["Product", "Warehouse", "Supplier", "Stock", "PurchaseOrder"],
+        "usecase_required_actors": ["Warehouse Manager", "Supplier", "Admin"],
+        "usecase_required_cases": ["Add Product", "Update Stock", "Create Purchase Order", "Generate Report"],
+        "db_required_tables": ["products", "warehouses", "suppliers", "purchase_orders"],
+        "class_required_classes": ["Product", "Warehouse", "Supplier", "PurchaseOrder"],
+        "sequence_required_actors": ["Manager", "System", "Supplier"],
+    },
+    "event_management": {
+        "er_required_entities": ["Event", "Attendee", "Organizer", "Venue", "Registration"],
+        "usecase_required_actors": ["Attendee", "Organizer", "Admin"],
+        "usecase_required_cases": ["Create Event", "Register Attendee", "Book Venue", "Make Payment"],
+        "db_required_tables": ["events", "attendees", "organizers", "venues", "registrations"],
+        "class_required_classes": ["Event", "Attendee", "Organizer", "Venue"],
+        "sequence_required_actors": ["Attendee", "Organizer", "System"],
+    },
+    "car_rental": {
+        "er_required_entities": ["Customer", "Car", "Rental", "Branch", "Payment"],
+        "usecase_required_actors": ["Customer", "Rental Agent", "Admin"],
+        "usecase_required_cases": ["Search Car", "Book Car", "Return Car", "Make Payment"],
+        "db_required_tables": ["customers", "cars", "rentals", "payments"],
+        "class_required_classes": ["Customer", "Car", "Rental", "Payment"],
+        "sequence_required_actors": ["Customer", "System", "Agent"],
+    },
+    "supermarket": {
+        "er_required_entities": ["Product", "Customer", "Sale", "Supplier"],
+        "usecase_required_actors": ["Customer", "Cashier", "Store Manager"],
+        "usecase_required_cases": ["Scan Product", "Generate Bill", "Make Payment", "Update Stock"],
+        "db_required_tables": ["products", "customers", "sales", "suppliers"],
+        "class_required_classes": ["Product", "Customer", "Sale", "Supplier"],
+        "sequence_required_actors": ["Customer", "Cashier", "System"],
+    },
+    "news_portal": {
+        "er_required_entities": ["Article", "Category", "Comment", "User"],
+        "usecase_required_actors": ["Reader", "Journalist", "Editor"],
+        "usecase_required_cases": ["Write Article", "Publish Article", "Comment"],
+        "db_required_tables": ["articles", "categories", "comments", "users"],
+        "class_required_classes": ["Article", "Category", "Comment", "User"],
+        "sequence_required_actors": ["Journalist", "Editor", "System"],
+    },
+    "courier": {
+        "er_required_entities": ["Customer", "Shipment", "Parcel", "Courier"],
+        "usecase_required_actors": ["Customer", "Courier", "Admin"],
+        "usecase_required_cases": ["Book Shipment", "Track Parcel", "Update Status", "Make Payment"],
+        "db_required_tables": ["customers", "shipments", "parcels", "couriers"],
+        "class_required_classes": ["Customer", "Shipment", "Parcel", "Courier"],
+        "sequence_required_actors": ["Customer", "Courier", "System"],
+    },
 }
 
 
@@ -277,20 +325,32 @@ def _normalize(s: str) -> str:
     return re.sub(r"[^a-z0-9]", "", s.lower())
 
 
+def _singular(s: str) -> str:
+    if len(s) > 4 and s.endswith("ies"):
+        return s[:-3] + "y"
+    if len(s) > 4 and s.endswith("s") and not s.endswith("ss"):
+        return s[:-1]
+    return s
+
+
 def _output_tokens(output: str) -> set:
     """Whole-word tokens (camelCase and snake_case split, plurals added)."""
     spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", output)
     words = re.findall(r"[a-z0-9]+", spaced.lower())
     tokens = set(words)
     for w in words:
-        if len(w) > 3 and w.endswith("s"):
-            tokens.add(w[:-1])
+        tokens.add(_singular(w))
     return tokens
 
 
+DIAGRAM_KEYS = {"er_diagram", "class_diagram", "sequence_diagram", "usecase_diagram"}
+
+
 def _matches(item: str, output: str, tokens: set = None) -> bool:
-    if _normalize(item) in _normalize(output):
-        return True
+    norm_item, norm_out = _normalize(item), _normalize(output)
+    for a in {norm_item, _singular(norm_item)}:
+        if a in norm_out or a in _singular(norm_out):
+            return True
     key = item.lower().strip()
     if tokens is None:
         tokens = _output_tokens(output)
@@ -302,15 +362,55 @@ def _matches(item: str, output: str, tokens: set = None) -> bool:
     return False
 
 
-def _score(required: list, output: str) -> tuple:
-    tokens = _output_tokens(output)
-    missing = [item for item in required if not _matches(item, output, tokens)]
-    score = max(0, 4 - len(missing))
-    return score, missing
+# ─── Only count names that are really part of the diagram / schema ─────────
+# Names inside comments, notes, titles or legends don't count, and for ER/class
+# diagrams and SQL the names must be declared (entity/class/CREATE TABLE).
+_NOTE_BLOCK = re.compile(r"(?ims)^\s*(note|legend|header|footer)\b[^\n:\"]*\n.*?^\s*end\s*\1\b[^\n]*")
+_SKIP_LINE = re.compile(r"(?i)^(?:'|(?:note|title|caption|header|footer|legend)\b)")
+_DECLARATION = re.compile(
+    r"(?im)^\s*(?:abstract\s+class|abstract|class|interface|enum|entity|object|table|struct|record)\b[ \t]*([^{\n]*)")
+_CREATE_TABLE = re.compile(r"(?i)create\s+table\s+(?:if\s+not\s+exists\s+)?([`\"\[]?[\w.]+)")
+_METHOD = re.compile(r"(?m)^\s*(?:[+\-#~]\s*)?(?:\{(?:static|abstract|classifier)\}\s*)?[\w<>\[\], ]*?\w+\s*\([^)\n]*\)")
+
+
+def _diagram_body(text: str) -> str:
+    """PlantUML without comments, notes, titles and legends."""
+    t = re.sub(r"(?s)/'.*?'/", "", text)
+    t = _NOTE_BLOCK.sub("", t)
+    return "\n".join(line for line in t.splitlines() if not _SKIP_LINE.match(line.strip()))
+
+
+def _sql_body(text: str) -> str:
+    """SQL without -- and /* */ comments."""
+    return re.sub(r"--[^\n]*", "", re.sub(r"(?s)/\*.*?\*/", "", text))
+
+
+def _declared_names(kind: str, text: str) -> list:
+    if kind in ("er_diagram", "class_diagram"):
+        return [m.group(1) for m in _DECLARATION.finditer(_diagram_body(text)) if m.group(1).strip()]
+    if kind == "db_schema":
+        return [m.group(1) for m in _CREATE_TABLE.finditer(_sql_body(text))]
+    return []
+
+
+def _meaningful_text(kind: str, text: str) -> str:
+    if kind == "db_schema":
+        return _sql_body(text)
+    if kind in DIAGRAM_KEYS:
+        return _diagram_body(text)
+    return text
+
+
+def _missing(required: list, kind: str, output: str) -> list:
+    names = _declared_names(kind, output)
+    if names:
+        return [item for item in required if not any(_matches(item, n, _output_tokens(n)) for n in names)]
+    body = _meaningful_text(kind, output)
+    tokens = _output_tokens(body)
+    return [item for item in required if not _matches(item, body, tokens)]
 
 
 # ─── Structural checks (so "generic" domains no longer get a fake 4/4) ───────
-DIAGRAM_KEYS = {"er_diagram", "class_diagram", "sequence_diagram", "usecase_diagram"}
 GENERIC_NOTE = "No domain rules for this description — structural check only"
 
 
@@ -320,6 +420,8 @@ def _structure_issues(kind: str, text: str) -> list:
     if kind in DIAGRAM_KEYS:
         if "@startuml" not in t or "@enduml" not in t:
             issues.append("@startuml/@enduml block")
+        elif kind == "class_diagram" and not _METHOD.search(_diagram_body(_as_text(text))):
+            issues.append("methods in classes")
     elif kind == "db_schema":
         if "create table" not in t:
             issues.append("CREATE TABLE statements")
@@ -346,7 +448,7 @@ def _domain_result(kind: str, output: str, domain: str, rule_key: str, noun: str
     if domain == "generic" or domain not in DOMAIN_RULES:
         return _generic_result(kind, output)
     required = DOMAIN_RULES[domain].get(rule_key, [])
-    _, missing = _score(required, output)
+    missing = _missing(required, kind, output)
     issues = _structure_issues(kind, output)
     all_missing = issues + missing
     score = max(0, 4 - len(all_missing))
@@ -380,9 +482,8 @@ def validate_usecase_diagram(usecase_diagram: str, domain: str) -> dict:
     if domain == "generic" or domain not in DOMAIN_RULES:
         return _generic_result("usecase_diagram", usecase_diagram)
     rules = DOMAIN_RULES[domain]
-    tokens = _output_tokens(usecase_diagram)
-    missing_actors = [a for a in rules.get("usecase_required_actors", []) if not _matches(a, usecase_diagram, tokens)]
-    missing_cases = [c for c in rules.get("usecase_required_cases", []) if not _matches(c, usecase_diagram, tokens)]
+    missing_actors = _missing(rules.get("usecase_required_actors", []), "usecase_diagram", usecase_diagram)
+    missing_cases = _missing(rules.get("usecase_required_cases", []), "usecase_diagram", usecase_diagram)
     issues = _structure_issues("usecase_diagram", usecase_diagram)
     score = max(0, 4 - (len(issues) + len(missing_actors) + len(missing_cases)))
     parts = []
@@ -439,7 +540,8 @@ def validate_output(kind: str, output, domain: str) -> dict:
 # ─── Auto-fix prompt ─────────────────────────────────────────────────────────
 FORMAT_HINTS = {
     "ER Diagram": "Return only the complete PlantUML code, starting with @startuml and ending with @enduml.",
-    "Class Diagram": "Return only the complete PlantUML code, starting with @startuml and ending with @enduml.",
+    "Class Diagram": ("Give every class attributes with types and methods with parameters and return types. "
+                      "Return only the complete PlantUML code, starting with @startuml and ending with @enduml."),
     "Sequence Diagram": "Return only the complete PlantUML code, starting with @startuml and ending with @enduml.",
     "Use Case Diagram": "Return only the complete PlantUML code, starting with @startuml and ending with @enduml.",
     "DB Schema": "Return only SQL CREATE TABLE statements with primary keys and foreign keys.",

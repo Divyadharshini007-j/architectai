@@ -3,7 +3,10 @@ import { Loader2, Building2, Sparkles, Code2, Database, GitBranch, Users, Layers
 
 const API_URL = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000/generate';
 const AGENT_URL = API_URL.replace(/\/generate$/, '/agent');
-const PLANTUML_SERVER = 'https://www.plantuml.com/plantuml';
+// Diagram previews are rendered by this server. Set VITE_PLANTUML_URL to a self-hosted
+// PlantUML server to keep confidential designs off the public plantuml.com.
+const PLANTUML_SERVER = (import.meta.env.VITE_PLANTUML_URL || 'https://www.plantuml.com/plantuml').replace(/\/$/, '');
+const PLANTUML_HOST = new URL(PLANTUML_SERVER, window.location.href).host;
 
 interface ValidationResult {
   score: number;
@@ -52,7 +55,7 @@ interface GenerateResponse {
     db_schema?: ValidationResult;
     tech_stack?: ValidationResult;
   };
-  [key: string]: any;
+  [key: string]: unknown;
 }
 
 const tabs = [
@@ -90,6 +93,12 @@ const outputOptions = [
   { value: 'usecase_diagram', label: 'Use Case Diagram only' },
   { value: 'db_schema', label: 'DB Schema only' },
   { value: 'tech_stack', label: 'Tech Stack only' },
+];
+
+const sqlDialectOptions = [
+  { value: 'postgresql', label: 'PostgreSQL' },
+  { value: 'mysql', label: 'MySQL' },
+  { value: 'sqlite', label: 'SQLite' },
 ];
 
 // ─── PlantUML encoding ───────────────────────────────────────────────────────
@@ -152,7 +161,7 @@ function PlantUMLPreview({ code }: { code: string }) {
 
   return (
     <div className="mt-4">
-      <p className="text-xs text-slate-500 mb-2">Rendered preview (via plantuml.com):</p>
+      <p className="text-xs text-slate-500 mb-2">Rendered preview (via {PLANTUML_HOST}):</p>
       {failed ? (
         <p className="text-xs text-red-400">
           Preview unavailable — the PlantUML code may have a syntax error. Edit it above and the preview will refresh.
@@ -248,6 +257,7 @@ function App() {
   const [error, setError] = useState<string | null>(null);
   const [selectedLLM, setSelectedLLM] = useState('gemini');
   const [selectedOutput, setSelectedOutput] = useState('all');
+  const [sqlDialect, setSqlDialect] = useState('postgresql');
   const [agentMode, setAgentMode] = useState(false);
   const useAgent = agentMode && selectedOutput === 'all';
   const [regeneratingTab, setRegeneratingTab] = useState<string | null>(null);
@@ -277,8 +287,8 @@ function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(
           useAgent
-            ? { description, llm: selectedLLM }
-            : { description, llm: selectedLLM, output_type: selectedOutput },
+            ? { description, llm: selectedLLM, sql_dialect: sqlDialect }
+            : { description, llm: selectedLLM, output_type: selectedOutput, sql_dialect: sqlDialect },
         ),
         mode: 'cors',
       });
@@ -314,6 +324,8 @@ function App() {
           instructions,                                   // empty = regenerate from scratch
           current_output: instructions ? (result[tabId] || '') : '',
           use_backup: false,                              // never swap in dataset output here
+          spec: result.spec,                              // keep names consistent with the other tabs
+          sql_dialect: sqlDialect,
         }),
         mode: 'cors',
       });
@@ -394,7 +406,7 @@ function App() {
           />
 
           {/* Selectors Row */}
-          <div className="mt-4 grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="mt-4 grid grid-cols-1 md:grid-cols-3 gap-4">
             <div>
               <label className="block text-sm font-medium text-slate-300 mb-2">Select LLM Model</label>
               <select
@@ -418,6 +430,20 @@ function App() {
                 className="w-full bg-slate-800 border border-slate-700 rounded-xl px-4 py-2 text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/50"
               >
                 {outputOptions.map((opt) => (
+                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium text-slate-300 mb-2">SQL Database</label>
+              <select
+                value={sqlDialect}
+                onChange={(e) => setSqlDialect(e.target.value)}
+                disabled={isLoading}
+                className="w-full bg-slate-800 border border-slate-700 rounded-xl px-4 py-2 text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/50"
+              >
+                {sqlDialectOptions.map((opt) => (
                   <option key={opt.value} value={opt.value}>{opt.label}</option>
                 ))}
               </select>
@@ -553,7 +579,7 @@ function App() {
             <div className="p-6">
               {/* Editable output */}
               <textarea
-                value={result[activeTab] || ''}
+                value={String(result[activeTab] ?? '')}
                 onChange={(e) => handleEdit(activeTab, e.target.value)}
                 placeholder="No content available for this output"
                 className="w-full bg-slate-950 rounded-xl p-4 overflow-auto h-[400px] text-sm text-slate-300 font-mono focus:outline-none focus:ring-1 focus:ring-emerald-500/50 resize-none"
@@ -649,7 +675,7 @@ function App() {
 
               {/* Rendered PlantUML preview for diagram tabs */}
               {DIAGRAM_TABS.includes(activeTab) && (
-                <PlantUMLPreview code={result[activeTab] || ''} />
+                <PlantUMLPreview code={String(result[activeTab] ?? '')} />
               )}
             </div>
           </div>

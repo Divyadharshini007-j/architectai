@@ -21,7 +21,7 @@ from validators import (
     validate_output,
     auto_fix_prompt,
 )
-from agent import ArchitectAgent
+from agent import ArchitectAgent, CLASS_DIAGRAM_DETAIL
 
 app = FastAPI()
 
@@ -42,13 +42,25 @@ COHERE_API_KEY = os.getenv("COHERE_API_KEY", "")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
 
 # gemini-2.0-flash / flash-lite were shut down on 1 June 2026 -> use a current model
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
+GEMINI_MODEL = (os.getenv("GEMINI_MODEL") or "gemini-3.1-flash-lite")
 # Groq retired llama-3.3-70b-versatile on 16 Aug 2026; gpt-oss-120b is Groq's recommended replacement
-GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
-MISTRAL_MODEL = os.getenv("MISTRAL_MODEL", "mistral-small-latest")
+GROQ_MODEL = (os.getenv("GROQ_MODEL") or "openai/gpt-oss-120b")
+MISTRAL_MODEL = (os.getenv("MISTRAL_MODEL") or "mistral-small-latest")
 # Free OpenRouter models rotate often. "openrouter/free" is a router that picks a
 # currently-free model for you, so it doesn't break when a specific one is removed.
-OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openrouter/free")
+OPENROUTER_MODEL = (os.getenv("OPENROUTER_MODEL") or "openrouter/free")
+
+# Which database the generated SQL (and tech stack) should target
+SQL_DIALECTS = {"postgresql": "PostgreSQL", "mysql": "MySQL", "sqlite": "SQLite"}
+DEFAULT_SQL_DIALECT = (os.getenv("SQL_DIALECT") or "postgresql").lower()
+
+
+def sql_dialect_name(key: str) -> str:
+    name = SQL_DIALECTS.get((key or DEFAULT_SQL_DIALECT).lower())
+    if not name:
+        raise HTTPException(status_code=400, detail=f"Unknown sql_dialect: {key}. Use one of {', '.join(SQL_DIALECTS)}")
+    return name
+
 
 GEMINI_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
@@ -505,6 +517,7 @@ class DescriptionInput(BaseModel):
     spec: Optional[dict] = None  # shared spec returned by the last "all" run; send it back on
                                  # single-tab regenerate/refine so that tab stays consistent
     allow_failover: bool = True  # if the chosen provider is out of quota/down, try other configured ones
+    sql_dialect: str = DEFAULT_SQL_DIALECT  # postgresql | mysql | sqlite
 
 # ─── Routes ───────────────────────────────────────────────────────────────────
 @app.get("/health")
@@ -527,18 +540,21 @@ def generate(input: DescriptionInput):
         spec, spec_error = generate_spec(ask_func, description)
         time.sleep(1)
     # Same spec text is also given to the auto-fix prompts
-    fix_description = description + spec_block(spec)
+    dialect = sql_dialect_name(input.sql_dialect)
+    fix_description = description + spec_block(spec) + f"\nTarget database: {dialect}"
 
     base = f"""You are a software architect. Based on this business description: {description}{spec_block(spec)}
 Generate only the requested output. No explanation, no extra text."""
 
     prompts = {
         "er_diagram":       base + "\n\nGenerate only the PlantUML ER diagram. Start with @startuml and end with @enduml.",
-        "class_diagram":    base + "\n\nGenerate only the PlantUML class diagram. Start with @startuml and end with @enduml.",
+        "class_diagram":    base + "\n\nGenerate only the PlantUML class diagram. " + CLASS_DIAGRAM_DETAIL + " Start with @startuml and end with @enduml.",
         "sequence_diagram": base + "\n\nGenerate only the PlantUML sequence diagram. Start with @startuml and end with @enduml.",
         "usecase_diagram":  base + "\n\nGenerate only the PlantUML use case diagram with all actors. Start with @startuml and end with @enduml.",
-        "db_schema":        base + "\n\nGenerate only SQL CREATE TABLE statements with primary keys and foreign keys.",
-        "tech_stack":       base + '\n\nGenerate only a JSON object with keys: "frontend", "backend", "database", "authentication", "hosting", "other".',
+        "db_schema":        base + f"\n\nGenerate only {dialect} SQL CREATE TABLE statements with primary keys and foreign keys. "
+                                   f"Use {dialect} data types and syntax so the script runs on {dialect} as-is.",
+        "tech_stack":       base + '\n\nGenerate only a JSON object with keys: "frontend", "backend", "database", "authentication", "hosting", "other".'
+                                 + f" Use {dialect} as the database.",
     }
 
     labels = {
@@ -675,6 +691,7 @@ class AgentInput(BaseModel):
     llm: str = "gemini"
     max_steps: int = 22
     allow_failover: bool = True
+    sql_dialect: str = DEFAULT_SQL_DIALECT
 
 
 @app.post("/agent")
@@ -685,6 +702,7 @@ def run_agent(input: AgentInput):
         input.description, ask_func,
         generate_spec=generate_spec, spec_block=spec_block, clean_output=clean_output,
         max_steps=max(4, min(input.max_steps, 30)),
+        sql_dialect=sql_dialect_name(input.sql_dialect),
     )
     out = agent.run()
     if not any(out[k] for k in OUTPUT_KEYS):
