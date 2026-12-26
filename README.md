@@ -20,7 +20,7 @@ Tick **Agent mode** in the UI (or call `POST /agent`) to let an LLM planner driv
 | `generate` | Creates an artifact, or revises it with specific fix instructions |
 | `validate` | Domain-rule score (0-4) and missing items |
 | `render_check` | Renders a diagram on the PlantUML server and reports syntax errors |
-| `sql_check` | Checks the schema against the selected database's syntax rules, creates it in SQLite and checks every foreign key target exists. SQLite schemas are really executed; for PostgreSQL/MySQL, SQLite is only an approximation, so statements it can't parse are reported as not verified rather than as errors |
+| `sql_check` | Checks the schema against the selected database's syntax rules, creates it in SQLite and checks every foreign key target exists. SQLite schemas are really executed; for PostgreSQL/MySQL, SQLite is only an approximation: errors every database rejects (trailing commas, unbalanced parentheses) still fail, while tables SQLite can't parse make the check *incomplete*. An incomplete check is shown as an open issue but is never sent back as a fix request |
 | `consistency_check` | Checks diagrams and schema use the spec's entities, tables and actors |
 | `finish` | Stops once all 6 artifacts exist |
 

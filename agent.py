@@ -113,31 +113,44 @@ def _sqlite_dialect(sql: str) -> str:
 
 # Syntax that the selected database does not accept. SQLite can only approximate
 # PostgreSQL/MySQL, so for those dialects these static rules are the dialect check.
+def _col_type(type_pattern: str) -> str:
+    """Matches type_pattern only where a column type is written: `name TYPE` after `(`, `,` or a line start."""
+    return r"(?im)(?:^|[(,])\s*[`\"]?\w+[`\"]?\s+(?:" + type_pattern + r")(?![\w])"
+
+
+# Errors every database rejects (SQLite parse errors alone can't tell these apart for PostgreSQL/MySQL).
+GENERIC_SQL_RULES = [
+    (r",\s*\)", "trailing comma before )"),
+    (r",\s*,", "double comma"),
+]
+
 DIALECT_RULES = {
     "postgresql": [
-        (r"\bDATETIME\b", "DATETIME is not a PostgreSQL type (use TIMESTAMP)"),
+        (_col_type(r"DATETIME"), "DATETIME is not a PostgreSQL type (use TIMESTAMP)"),
         (r"\bAUTO_?INCREMENT\b", "AUTO_INCREMENT/AUTOINCREMENT is not PostgreSQL (use GENERATED ... AS IDENTITY or SERIAL)"),
         (r"`", "backtick identifiers are MySQL syntax"),
         (r"\bENGINE\s*=", "ENGINE= is MySQL syntax"),
         (r"\bUNSIGNED\b", "UNSIGNED is not PostgreSQL"),
-        (r"\b(TINY|MEDIUM)INT\b", "TINYINT/MEDIUMINT are not PostgreSQL types"),
-        (r"\b(SMALL|BIG)?INT(EGER)?\s*\(\d+\)", "INT(n) display widths are not PostgreSQL"),
-        (r"\bENUM\s*\(", "inline ENUM(...) is MySQL (use CREATE TYPE ... AS ENUM or a CHECK)"),
+        (_col_type(r"(TINY|MEDIUM)INT"), "TINYINT/MEDIUMINT are not PostgreSQL types"),
+        (_col_type(r"(SMALL|BIG)?INT(EGER)?\s*\(\d+\)"), "INT(n) display widths are not PostgreSQL"),
+        (_col_type(r"ENUM\s*\("), "inline ENUM(...) column types are MySQL (use CREATE TYPE ... AS ENUM or a CHECK)"),
     ],
     "mysql": [
         (r"\bGENERATED\s+(ALWAYS|BY\s+DEFAULT)\s+AS\s+IDENTITY", "GENERATED ... AS IDENTITY is not MySQL (use AUTO_INCREMENT)"),
         (r"::\w+", ":: casts are PostgreSQL syntax"),
-        (r"\b(BYTEA|JSONB|TIMESTAMPTZ|BIGSERIAL|SMALLSERIAL)\b", "BYTEA/JSONB/TIMESTAMPTZ/BIGSERIAL are PostgreSQL types"),
-        (r"(?im)^\s*\"?\w+\"?\s+UUID\b", "MySQL has no UUID column type (use CHAR(36) or BINARY(16))"),
+        (_col_type(r"(BYTEA|JSONB|TIMESTAMPTZ|BIGSERIAL|SMALLSERIAL)"), "BYTEA/JSONB/TIMESTAMPTZ/BIGSERIAL are PostgreSQL types"),
+        (_col_type(r"UUID"), "MySQL has no UUID column type (use CHAR(36) or BINARY(16))"),
         (r"\bgen_random_uuid\s*\(", "gen_random_uuid() is PostgreSQL"),
         (r"\bAUTOINCREMENT\b", "AUTOINCREMENT is SQLite (use AUTO_INCREMENT)"),
+        (r"\bCREATE\s+TYPE\b", "CREATE TYPE is PostgreSQL (use an inline ENUM(...) column)"),
     ],
     "sqlite": [
         (r"\bAUTO_INCREMENT\b", "AUTO_INCREMENT is MySQL (SQLite uses INTEGER PRIMARY KEY AUTOINCREMENT)"),
         (r"\bGENERATED\s+(ALWAYS|BY\s+DEFAULT)\s+AS\s+IDENTITY", "GENERATED ... AS IDENTITY is not SQLite"),
-        (r"\b(SMALL|BIG)?SERIAL\b", "SERIAL is PostgreSQL (SQLite uses INTEGER PRIMARY KEY)"),
-        (r"\bENUM\s*\(", "ENUM(...) is not SQLite (use TEXT with a CHECK)"),
+        (_col_type(r"(SMALL|BIG)?SERIAL"), "SERIAL is PostgreSQL (SQLite uses INTEGER PRIMARY KEY)"),
+        (_col_type(r"ENUM\s*\("), "ENUM(...) is not SQLite (use TEXT with a CHECK)"),
         (r"::\w+", ":: casts are PostgreSQL syntax"),
+        (r"\bCREATE\s+TYPE\b", "CREATE TYPE is PostgreSQL"),
     ],
 }
 
@@ -148,17 +161,27 @@ def _strip_sql_comments(sql: str) -> str:
     return re.sub(r"--[^\n]*", "", re.sub(r"(?s)/\*.*?\*/", "", sql))
 
 
+def _sql_code(sql: str) -> str:
+    """SQL without comments, code fences and string literals (so 'DATETIME' in a default is ignored)."""
+    return re.sub(r"'(?:[^']|'')*'", "''", _strip_sql_comments(sql))
+
+
 def sql_dialect_problems(sql: str, dialect: str) -> list:
-    body = _strip_sql_comments(sql)
-    return [msg for pattern, msg in DIALECT_RULES.get(dialect.lower(), []) if re.search(pattern, body, re.I)]
+    body = _sql_code(sql)
+    problems = [msg for pattern, msg in GENERIC_SQL_RULES + DIALECT_RULES.get(dialect.lower(), [])
+                if re.search(pattern, body, re.I)]
+    if body.count("(") != body.count(")"):
+        problems.append("unbalanced parentheses")
+    return problems
 
 
 def detect_sql_dialect(sql: str):
     """Best guess of which database a schema was written for; None if it looks portable."""
-    body = _strip_sql_comments(sql)
-    if re.search(r"\bAUTO_INCREMENT\b|`|\bENGINE\s*=|\bUNSIGNED\b|\bTINYINT\b", body, re.I):
+    body = _sql_code(sql)
+    if re.search(r"\bAUTO_INCREMENT\b|`|\bENGINE\s*=|\bUNSIGNED\b", body, re.I) or re.search(_col_type("TINYINT"), body):
         return "mysql"
-    if re.search(r"\b(BIG|SMALL)?SERIAL\b|AS\s+IDENTITY|::\w+|\b(BYTEA|JSONB|TIMESTAMPTZ)\b|gen_random_uuid", body, re.I):
+    if (re.search(r"AS\s+IDENTITY|::\w+|gen_random_uuid|\bCREATE\s+TYPE\b", body, re.I)
+            or re.search(_col_type(r"(BIG|SMALL)?SERIAL|BYTEA|JSONB|TIMESTAMPTZ"), body)):
         return "postgresql"
     if re.search(r"\bAUTOINCREMENT\b", body, re.I):
         return "sqlite"
@@ -293,7 +316,8 @@ class ArchitectAgent:
                         problems.append(f"{tname}: {e}")
                     else:
                         unparsed[tname.lower()] = str(e)
-            tables = {r[0].lower() for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+            tables = {r[0].lower() for r in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND lower(name) NOT GLOB 'sqlite_*'")}
             if not tables and not unparsed:
                 problems.append("no CREATE TABLE statement could be parsed")
             for t in tables:
@@ -311,16 +335,22 @@ class ArchitectAgent:
             con.close()
         note = ""
         if unparsed:
-            note = (f" Not verified ({self.sql_dialect} syntax SQLite can't parse, not an error): "
-                    + ", ".join(sorted(unparsed)) + ".")
+            note = (f" SQLite could not parse {', '.join(sorted(unparsed))}; on its own that is not a confirmed "
+                    f"{self.sql_dialect} error, so don't revise for it.")
         if problems:
             detail = "; ".join(problems[:8])
             self.checks["db_schema"] = {"ok": False, "detail": detail}
             return f"SQL problems for {self.sql_dialect}: {detail}.{note}"
         how = "executed in SQLite" if native else f"{self.sql_dialect} syntax rules + SQLite approximation"
+        if unparsed:
+            # Incomplete is neither a pass nor a failure: reported as an open issue, never as a fix request.
+            detail = (f"{len(tables)} of {len(tables) + len(unparsed)} tables verified ({how}); "
+                      f"not verified: {', '.join(sorted(unparsed))}")
+            self.checks["db_schema"] = {"ok": None, "incomplete": True, "detail": detail}
+            return f"Schema check INCOMPLETE (not a pass): {detail}.{note}"
         detail = f"{len(tables)} tables, all foreign keys valid ({how})"
-        self.checks["db_schema"] = {"ok": True, "detail": detail + ("; " + note.strip() if note else "")}
-        return f"Schema OK: {detail}.{note}"
+        self.checks["db_schema"] = {"ok": True, "detail": detail}
+        return f"Schema OK: {detail}."
 
     def tool_consistency_check(self, args):
         if not self.spec:
@@ -392,6 +422,7 @@ class ArchitectAgent:
             check = self.checks.get(art)
             needs_check = art in DIAGRAMS or art == "db_schema"
             check_txt = ("not checked" if not check else
+                         f"INCOMPLETE, not an error ({check['detail']})" if check.get("incomplete") else
                          "passed" if check["ok"] else "skipped" if check["ok"] is None else f"FAILED ({check['detail']})")
             left = MAX_REVISIONS - self.revisions.get(art, 0)
             line = f"- {art}: score {val.get('score', '?')}/4; revisions left {left}"
@@ -486,6 +517,9 @@ class ArchitectAgent:
         for art in self.outputs:
             self.validation[art] = validate_output(art, self.outputs[art], self.domain)
         open_issues = {k: v for k, v in self._problems().items() if v != ["not generated"]}
+        for art, check in self.checks.items():
+            if check.get("incomplete"):
+                open_issues.setdefault(art, []).append("check incomplete: " + check["detail"])
         if not self.summary:
             self.summary = self._auto_summary(open_issues)
         return {
