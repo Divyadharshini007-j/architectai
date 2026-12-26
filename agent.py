@@ -107,6 +107,8 @@ def _sqlite_dialect(sql: str) -> str:
     s = re.sub(r"\bGENERATED\s+(ALWAYS|BY\s+DEFAULT)\s+AS\s+IDENTITY(\s*\([^)]*\))?", "", s, flags=re.I)
     s = re.sub(r"\b(SMALL|BIG)?SERIAL\b", "INTEGER", s, flags=re.I)
     s = re.sub(r"::\w+", "", s)
+    s = re.sub(r"\$(\w*)\$.*?\$\1\$", "''", s, flags=re.S)  # dollar-quoted string
+    s = s.replace("\\'", "''")                                # MySQL \' escape
     s = re.sub(r"\bDEFAULT\s+(\w+\(\))", r"DEFAULT (\1)", s, flags=re.I)
     return s
 
@@ -161,9 +163,30 @@ def _strip_sql_comments(sql: str) -> str:
     return re.sub(r"--[^\n]*", "", re.sub(r"(?s)/\*.*?\*/", "", sql))
 
 
+_SQL_TOKEN = re.compile(
+    r"--[^\n]*"                        # line comment
+    r"|/\*.*?(?:\*/|$)"                 # block comment
+    r"|'(?:[^'\\]|''|\\.)*'"            # string literal ('' or \' escapes)
+    r"|\$(\w*)\$.*?\$\1\$"               # PostgreSQL dollar-quoted string
+    r"|\"(?:[^\"]|\"\")*\""               # "quoted identifier" (a string in MySQL's default mode)
+    r"|`(?:[^`]|``)*`",                  # `MySQL identifier`
+    re.S,
+)
+
+
+def _mask_sql_token(m) -> str:
+    tok = m.group(0)
+    if tok.startswith(("--", "/*")):
+        return " "
+    if tok[0] in "\"`":
+        return tok[0] + "q" + tok[0]  # keep it a one-word identifier so column-type rules still apply
+    return "''"
+
+
 def _sql_code(sql: str) -> str:
-    """SQL without comments, code fences and string literals (so 'DATETIME' in a default is ignored)."""
-    return re.sub(r"'(?:[^']|'')*'", "''", _strip_sql_comments(sql))
+    """SQL punctuation and keywords only: comments removed, string contents and quoted names masked,
+    so text like 'DATETIME' or "Welcome :)" can't trigger the syntax rules."""
+    return _SQL_TOKEN.sub(_mask_sql_token, re.sub(r"```\w*", "", sql))
 
 
 def sql_dialect_problems(sql: str, dialect: str) -> list:
