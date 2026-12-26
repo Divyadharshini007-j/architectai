@@ -20,11 +20,11 @@ Tick **Agent mode** in the UI (or call `POST /agent`) to let an LLM planner driv
 | `generate` | Creates an artifact, or revises it with specific fix instructions |
 | `validate` | Domain-rule score (0-4) and missing items |
 | `render_check` | Renders a diagram on the PlantUML server and reports syntax errors |
-| `sql_check` | Runs the schema in SQLite and checks every foreign key target exists |
+| `sql_check` | Checks the schema against the selected database's syntax rules, creates it in SQLite and checks every foreign key target exists. SQLite schemas are really executed; for PostgreSQL/MySQL, SQLite is only an approximation, so statements it can't parse are reported as not verified rather than as errors |
 | `consistency_check` | Checks diagrams and schema use the spec's entities, tables and actors |
 | `finish` | Stops once all 6 artifacts exist |
 
-Guardrails: a step limit (`max_steps`, default 22), at most 2 revisions per artifact, and a deterministic fallback policy when the planner's reply is not valid JSON. The response has the same keys as `/generate` plus `agent.trace` (every thought, tool call and observation), shown in the UI as the agent trace.
+Guardrails: a step limit (`max_steps`, default 22), at most 2 revisions per artifact (a revision that scores lower is rejected unless the current version failed its render/SQL check), and a deterministic fallback policy when the planner's reply is not valid JSON. The response has the same keys as `/generate` plus `agent.trace` (every thought, tool call and observation), shown in the UI as the agent trace.
 
 ## Project layout
 
@@ -121,5 +121,6 @@ These scripts produce the per-provider datasets in `dataset/` and the comparison
 
 - **Diagram previews use a public server.** By default, diagram text is sent to plantuml.com for rendering. Don't enter confidential details, or run your own server (`docker run -p 8080:8080 plantuml/plantuml-server`) and set `VITE_PLANTUML_URL` and `PLANTUML_SERVER` to `http://localhost:8080`.
 - **Scores are automatic checks, not an expert review.** They confirm that expected names and structure are present and, in Agent mode, that diagrams render and the SQL runs. They do not prove a design is correct, so review the outputs before using them.
+- **Backups follow the selected database.** If every provider fails, saved backup outputs are used, but a saved DB schema or tech stack written for a different database is replaced by an error.
 - **Domain rules cover common systems only.** Descriptions that don't match a known domain get structural checks only.
 - **Hosting online needs configuration.** Build the frontend with `VITE_API_URL` pointing to your hosted backend.

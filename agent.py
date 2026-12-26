@@ -50,7 +50,7 @@ TOOL_DOCS = """Tools (call exactly one per step):
   when it already exists and instructions are given (put the problems to fix in instructions).
 - validate {"artifact": <name>}  -> domain-rule score 0-4 and missing items.
 - render_check {"artifact": <diagram name>}  -> renders a PlantUML diagram and reports syntax errors.
-- sql_check {}  -> runs db_schema in SQLite and checks every foreign key points to a real table/column.
+- sql_check {}  -> checks db_schema against the selected database's syntax rules, creates it in SQLite (an approximation for PostgreSQL/MySQL) and checks every foreign key points to a real table/column.
 - consistency_check {}  -> checks ER, class, use case and schema use the spec's entities, tables and actors.
 - finish {"summary": <one paragraph for the user>}  -> stop. Only allowed when all 6 artifacts exist.
 Artifact names: er_diagram, class_diagram, sequence_diagram, usecase_diagram, db_schema, tech_stack."""
@@ -95,7 +95,7 @@ def _plantuml_encode(text: str) -> str:
 
 def _sqlite_dialect(sql: str) -> str:
     """Strip MySQL/Postgres-only syntax that SQLite cannot parse but that is not a real error."""
-    s = re.sub(r"--[^\n]*", "", sql)
+    s = _strip_sql_comments(sql)
     s = re.sub(r"\bAUTO_?INCREMENT\b(\s*=\s*\d+)?", "", s, flags=re.I)
     s = re.sub(r"\bENUM\s*\([^)]*\)", "TEXT", s, flags=re.I)
     s = re.sub(r"\bUNSIGNED\b", "", s, flags=re.I)
@@ -103,7 +103,66 @@ def _sqlite_dialect(sql: str) -> str:
     s = re.sub(r"\bCOMMENT\s+'[^']*'", "", s, flags=re.I)
     s = re.sub(r"\)\s*(ENGINE|DEFAULT\s+CHARSET|CHARSET)[^;]*;", ");", s, flags=re.I)
     s = re.sub(r",\s*(UNIQUE\s+)?(INDEX|KEY)\s+\w*\s*\([^)]*\)", "", s, flags=re.I)
+    # PostgreSQL-only syntax
+    s = re.sub(r"\bGENERATED\s+(ALWAYS|BY\s+DEFAULT)\s+AS\s+IDENTITY(\s*\([^)]*\))?", "", s, flags=re.I)
+    s = re.sub(r"\b(SMALL|BIG)?SERIAL\b", "INTEGER", s, flags=re.I)
+    s = re.sub(r"::\w+", "", s)
+    s = re.sub(r"\bDEFAULT\s+(\w+\(\))", r"DEFAULT (\1)", s, flags=re.I)
     return s
+
+
+# Syntax that the selected database does not accept. SQLite can only approximate
+# PostgreSQL/MySQL, so for those dialects these static rules are the dialect check.
+DIALECT_RULES = {
+    "postgresql": [
+        (r"\bDATETIME\b", "DATETIME is not a PostgreSQL type (use TIMESTAMP)"),
+        (r"\bAUTO_?INCREMENT\b", "AUTO_INCREMENT/AUTOINCREMENT is not PostgreSQL (use GENERATED ... AS IDENTITY or SERIAL)"),
+        (r"`", "backtick identifiers are MySQL syntax"),
+        (r"\bENGINE\s*=", "ENGINE= is MySQL syntax"),
+        (r"\bUNSIGNED\b", "UNSIGNED is not PostgreSQL"),
+        (r"\b(TINY|MEDIUM)INT\b", "TINYINT/MEDIUMINT are not PostgreSQL types"),
+        (r"\b(SMALL|BIG)?INT(EGER)?\s*\(\d+\)", "INT(n) display widths are not PostgreSQL"),
+        (r"\bENUM\s*\(", "inline ENUM(...) is MySQL (use CREATE TYPE ... AS ENUM or a CHECK)"),
+    ],
+    "mysql": [
+        (r"\bGENERATED\s+(ALWAYS|BY\s+DEFAULT)\s+AS\s+IDENTITY", "GENERATED ... AS IDENTITY is not MySQL (use AUTO_INCREMENT)"),
+        (r"::\w+", ":: casts are PostgreSQL syntax"),
+        (r"\b(BYTEA|JSONB|TIMESTAMPTZ|BIGSERIAL|SMALLSERIAL)\b", "BYTEA/JSONB/TIMESTAMPTZ/BIGSERIAL are PostgreSQL types"),
+        (r"(?im)^\s*\"?\w+\"?\s+UUID\b", "MySQL has no UUID column type (use CHAR(36) or BINARY(16))"),
+        (r"\bgen_random_uuid\s*\(", "gen_random_uuid() is PostgreSQL"),
+        (r"\bAUTOINCREMENT\b", "AUTOINCREMENT is SQLite (use AUTO_INCREMENT)"),
+    ],
+    "sqlite": [
+        (r"\bAUTO_INCREMENT\b", "AUTO_INCREMENT is MySQL (SQLite uses INTEGER PRIMARY KEY AUTOINCREMENT)"),
+        (r"\bGENERATED\s+(ALWAYS|BY\s+DEFAULT)\s+AS\s+IDENTITY", "GENERATED ... AS IDENTITY is not SQLite"),
+        (r"\b(SMALL|BIG)?SERIAL\b", "SERIAL is PostgreSQL (SQLite uses INTEGER PRIMARY KEY)"),
+        (r"\bENUM\s*\(", "ENUM(...) is not SQLite (use TEXT with a CHECK)"),
+        (r"::\w+", ":: casts are PostgreSQL syntax"),
+    ],
+}
+
+
+def _strip_sql_comments(sql: str) -> str:
+    """Also drops markdown code fences, whose backticks would look like MySQL identifiers."""
+    sql = re.sub(r"```\w*", "", sql)
+    return re.sub(r"--[^\n]*", "", re.sub(r"(?s)/\*.*?\*/", "", sql))
+
+
+def sql_dialect_problems(sql: str, dialect: str) -> list:
+    body = _strip_sql_comments(sql)
+    return [msg for pattern, msg in DIALECT_RULES.get(dialect.lower(), []) if re.search(pattern, body, re.I)]
+
+
+def detect_sql_dialect(sql: str):
+    """Best guess of which database a schema was written for; None if it looks portable."""
+    body = _strip_sql_comments(sql)
+    if re.search(r"\bAUTO_INCREMENT\b|`|\bENGINE\s*=|\bUNSIGNED\b|\bTINYINT\b", body, re.I):
+        return "mysql"
+    if re.search(r"\b(BIG|SMALL)?SERIAL\b|AS\s+IDENTITY|::\w+|\b(BYTEA|JSONB|TIMESTAMPTZ)\b|gen_random_uuid", body, re.I):
+        return "postgresql"
+    if re.search(r"\bAUTOINCREMENT\b", body, re.I):
+        return "sqlite"
+    return None
 
 
 def _norm(name: str) -> str:
@@ -170,7 +229,8 @@ class ArchitectAgent:
         if current:
             self.revisions[art] = self.revisions.get(art, 0) + 1
             old = validate_output(art, current, self.domain)
-            if val["score"] < old["score"]:
+            current_failed_check = self.checks.get(art, {}).get("ok") is False
+            if val["score"] < old["score"] and not current_failed_check:
                 return (f"Revision scored {val['score']}/4 ({val['feedback']}), worse than the current "
                         f"{old['score']}/4, so the current {LABELS[art]} was kept.")
         self.outputs[art] = out
@@ -213,9 +273,13 @@ class ArchitectAgent:
     def tool_sql_check(self, args):
         if "db_schema" not in self.outputs:
             return "db_schema does not exist yet."
-        sql = _sqlite_dialect(self.outputs["db_schema"])
+        dialect = self.sql_dialect.lower()
+        native = dialect == "sqlite"  # only SQLite can really be executed here
+        raw = self.outputs["db_schema"]
+        sql = _strip_sql_comments(raw) if native else _sqlite_dialect(raw)
         con = sqlite3.connect(":memory:")
-        problems = []
+        problems = sql_dialect_problems(raw, dialect)
+        unparsed = {}  # non-SQLite dialects: SQLite parse failures are only notes, not errors
         try:
             for stmt in (s.strip() for s in sql.split(";")):
                 if not re.match(r"create\s+table", stmt, re.I):
@@ -224,13 +288,19 @@ class ArchitectAgent:
                     con.execute(stmt)
                 except sqlite3.Error as e:
                     name = re.search(r"create\s+table\s+(?:if\s+not\s+exists\s+)?[`\"]?(\w+)", stmt, re.I)
-                    problems.append(f"{name.group(1) if name else 'table'}: {e}")
-            tables = {r[0].lower() for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if not tables:
+                    tname = name.group(1) if name else "table"
+                    if native:
+                        problems.append(f"{tname}: {e}")
+                    else:
+                        unparsed[tname.lower()] = str(e)
+            tables = {r[0].lower() for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+            if not tables and not unparsed:
                 problems.append("no CREATE TABLE statement could be parsed")
             for t in tables:
                 for fk in con.execute(f'PRAGMA foreign_key_list("{t}")'):
                     ref_table, from_col, to_col = fk[2], fk[3], fk[4]
+                    if ref_table.lower() in unparsed:
+                        continue
                     if ref_table.lower() not in tables:
                         problems.append(f"{t}.{from_col} references missing table {ref_table}")
                         continue
@@ -239,12 +309,18 @@ class ArchitectAgent:
                         problems.append(f"{t}.{from_col} references missing column {ref_table}.{to_col}")
         finally:
             con.close()
+        note = ""
+        if unparsed:
+            note = (f" Not verified ({self.sql_dialect} syntax SQLite can't parse, not an error): "
+                    + ", ".join(sorted(unparsed)) + ".")
         if problems:
             detail = "; ".join(problems[:8])
             self.checks["db_schema"] = {"ok": False, "detail": detail}
-            return f"SQL problems: {detail}"
-        self.checks["db_schema"] = {"ok": True, "detail": f"{len(tables)} tables, all foreign keys valid"}
-        return f"Schema OK: {len(tables)} tables created, all foreign keys point to real tables/columns."
+            return f"SQL problems for {self.sql_dialect}: {detail}.{note}"
+        how = "executed in SQLite" if native else f"{self.sql_dialect} syntax rules + SQLite approximation"
+        detail = f"{len(tables)} tables, all foreign keys valid ({how})"
+        self.checks["db_schema"] = {"ok": True, "detail": detail + ("; " + note.strip() if note else "")}
+        return f"Schema OK: {detail}.{note}"
 
     def tool_consistency_check(self, args):
         if not self.spec:

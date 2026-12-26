@@ -21,7 +21,7 @@ from validators import (
     validate_output,
     auto_fix_prompt,
 )
-from agent import ArchitectAgent, CLASS_DIAGRAM_DETAIL
+from agent import ArchitectAgent, CLASS_DIAGRAM_DETAIL, detect_sql_dialect
 
 app = FastAPI()
 
@@ -158,6 +158,25 @@ def get_backup(description: str):
 def normalized_backup(record: dict) -> dict:
     """Backup record -> {output_key: string}, tech_stack as pretty JSON text."""
     return {k: _stringify(record.get(k, "")) for k in OUTPUT_KEYS}
+
+
+def backup_for_dialect(data: dict, dialect: str):
+    """Saved backups were written for various databases. Don't hand out a schema or tech
+    stack for a different database than the one selected; return an explicit error instead."""
+    key = dialect.lower()
+    out, skipped = dict(data), []
+    schema_db = detect_sql_dialect(data.get("db_schema", ""))
+    if schema_db and schema_db != key:
+        skipped.append("db_schema")
+    stack_dbs = {db for db, pattern in (("postgresql", r"postgres"), ("mysql", r"mysql|mariadb"), ("sqlite", r"sqlite"))
+                 if re.search(pattern, data.get("tech_stack", ""), re.I)}
+    if stack_dbs and key not in stack_dbs:
+        skipped.append("tech_stack")
+    for k in skipped:
+        label = "DB schema" if k == "db_schema" else "tech stack"
+        out[k] = (f"ERROR: the saved backup {label} is for a different database than {dialect}. "
+                  "Try again when an AI provider is available.")
+    return out, skipped
 
 # ─── LLM Functions (timeout = 20s to avoid hanging) ──────────────────────────
 # Quota / resilience settings. All can be tuned from .env because provider limits change.
@@ -637,21 +656,22 @@ Generate only the requested output. No explanation, no extra text."""
     if all_failed:
         backup = get_backup(description)
         if backup:
-            data = normalized_backup(backup)
+            data, skipped = backup_for_dialect(normalized_backup(backup), dialect)
             bdomain = domain if domain != "generic" else detect_domain(backup.get("description", ""))
             return {
                 **data,
                 "source": "dataset_backup",
-                "fallback_tabs": list(data.keys()),
+                "fallback_tabs": [k for k in data if k not in skipped],
                 "api_errors": api_errors,
                 "llm_used": llm,
                 "llm_requested": llm,
                 "failover": False,
                 "retryable": retryable,
-                "providers_by_tab": {k: "dataset" for k in data},
+                "providers_by_tab": {k: None if k in skipped else "dataset" for k in data},
                 "domain_detected": bdomain,
                 "spec": backup.get("spec"),
-                "validation": {k: validate_output(k, data[k], bdomain) for k in OUTPUT_KEYS},
+                "validation": {k: {"score": 0, "missing": [], "feedback": "No backup for this database"} if k in skipped
+                               else validate_output(k, data[k], bdomain) for k in OUTPUT_KEYS},
             }
         first = api_errors[0] if api_errors else "unknown error"
         return {"error": f"Generation failed ({first}) and no matching dataset record was found."}
@@ -661,9 +681,9 @@ Generate only the requested output. No explanation, no extra text."""
     if input.use_backup and any(str(v).startswith("ERROR") for v in results.values()):
         backup = get_backup(description)
         if backup:
-            data = normalized_backup(backup)
+            data, skipped = backup_for_dialect(normalized_backup(backup), dialect)
             for key in list(results):
-                if str(results[key]).startswith("ERROR") and data.get(key):
+                if str(results[key]).startswith("ERROR") and data.get(key) and key not in skipped:
                     results[key] = data[key]
                     validations[key] = validate_output(key, data[key], domain)
                     fallback_tabs.append(key)
